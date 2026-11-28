@@ -2,7 +2,11 @@
 # записей ETL-проекта. Сетевые запросы и реальная база PostgreSQL здесь не нужны.
 
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
+
+import requests
 
 from src.main import GraderETL
 
@@ -74,6 +78,96 @@ class GraderETLTests(unittest.TestCase):
 
         # Проверяем результат именно этого сценария валидации URL.
         self.assertIsNone(self.etl.normalize_record(record, 1))
+
+    def test_submit_without_result_is_loaded_with_warning(self):
+        """submit с is_correct=null загружается, но попадает в предупреждение лога."""
+        with self.assertLogs(level="WARNING") as logs:
+            result = self.etl.normalize_data([self.valid_record(is_correct=None)])
+        self.assertEqual(len(result), 1)
+        self.assertIsNone(result[0]["is_correct"])
+        self.assertIn("is_correct=NULL", logs.output[0])
+
+
+class WindowTests(unittest.TestCase):
+    """Разбиение периода на окна загрузки."""
+
+    def test_period_is_split_without_gaps_and_overlaps(self):
+        start = datetime(2023, 4, 1, 0, 0, tzinfo=timezone.utc)
+        end = datetime(2023, 4, 1, 2, 30, tzinfo=timezone.utc)
+        windows = GraderETL.split_into_windows(start, end, timedelta(hours=1))
+
+        self.assertEqual(len(windows), 3)
+        self.assertEqual(windows[0][0], start)
+        self.assertEqual(windows[-1][1], end)  # последнее окно обрезано по end
+        for (_, prev_end), (next_start, _) in zip(windows, windows[1:]):
+            self.assertEqual(prev_end, next_start)
+
+    def test_windows_use_api_datetime_format(self):
+        etl = GraderETL(Path(__file__).resolve().parent)
+        etl.start_at, etl.end_at = "2023-04-01 12:46:47.860798", "2023-04-01 12:47:47.860798"
+        self.assertEqual(etl.windows(), [("2023-04-01 12:46:47.860798", "2023-04-01 12:47:47.860798")])
+
+    def test_start_after_end_is_rejected(self):
+        etl = GraderETL(Path(__file__).resolve().parent)
+        etl.start_at, etl.end_at = "2024-01-02 00:00:00", "2024-01-01 00:00:00"
+        with self.assertRaises(ValueError):
+            etl.windows()
+
+
+class FetchRetryTests(unittest.TestCase):
+    """Повторные попытки скачивания окна."""
+
+    def setUp(self):
+        self.etl = GraderETL(Path(__file__).resolve().parent)
+        self.etl.fetch_retries = 3
+        self.etl.retry_backoff = 0
+
+    @staticmethod
+    def response(status, payload=None):
+        resp = mock.Mock(status_code=status, ok=200 <= status < 300, reason="test")
+        resp.json.return_value = payload
+        return resp
+
+    def test_retries_after_timeout_and_server_error(self):
+        side_effect = [requests.Timeout("slow"), self.response(503), self.response(200, [{"a": 1}])]
+        with mock.patch("src.main.requests.get", side_effect=side_effect) as get, \
+                self.assertLogs(level="WARNING"):
+            data = self.etl.fetch_window("s", "e")
+        self.assertEqual(data, [{"a": 1}])
+        self.assertEqual(get.call_count, 3)
+
+    def test_gives_up_after_all_retries(self):
+        with mock.patch("src.main.requests.get", side_effect=requests.Timeout("slow")) as get, \
+                self.assertLogs(level="WARNING"):
+            with self.assertRaises(requests.Timeout):
+                self.etl.fetch_window("s", "e")
+        self.assertEqual(get.call_count, 3)
+
+    def test_client_error_is_not_retried(self):
+        with mock.patch("src.main.requests.get", return_value=self.response(403)) as get:
+            with self.assertRaises(RuntimeError):
+                self.etl.fetch_window("s", "e")
+        self.assertEqual(get.call_count, 1)
+
+
+class BatchInsertTests(unittest.TestCase):
+    """Пакетная вставка через executemany."""
+
+    def test_records_are_inserted_in_chunks(self):
+        etl = GraderETL(Path(__file__).resolve().parent)
+        etl.batch_size = 2
+        records = [{"n": i} for i in range(5)]
+
+        cursor = mock.MagicMock()
+        cursor.rowcount = 2
+        connection = mock.MagicMock()
+        connection.cursor.return_value.__enter__.return_value = cursor
+
+        inserted = etl.insert_batch(connection, records)
+
+        chunks = [c.args[1] for c in cursor.executemany.call_args_list]
+        self.assertEqual(chunks, [records[0:2], records[2:4], records[4:5]])
+        self.assertEqual(inserted, 6)  # rowcount=2 на каждый из трёх пакетов
 
 
 if __name__ == "__main__":

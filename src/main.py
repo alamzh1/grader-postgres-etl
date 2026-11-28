@@ -102,7 +102,20 @@ class GraderETL:
         self.end_at = os.getenv("END_AT", API_DEFAULT_END)
 
         # Таймаут ограничивает время ожидания ответа одного HTTP-запроса.
-        self.timeout = int(os.getenv("REQUEST_TIMEOUT", "60"))
+        # API отвечает медленно (~30 с на пустой запрос + ~30 с на 1000 записей).
+        self.timeout = int(os.getenv("REQUEST_TIMEOUT", "180"))
+
+        # Период скачивается окнами: один запрос на весь диапазон в несколько
+        # лет упирается в таймаут и держит в памяти весь ответ. Час днём —
+        # около 800 записей и ~1 минута ответа API.
+        self.window_size = timedelta(hours=float(os.getenv("FETCH_WINDOW_HOURS", "1")))
+
+        # Повторы при сетевых сбоях / 5xx: задержка растёт 5, 10, 20 ... секунд.
+        self.fetch_retries = int(os.getenv("FETCH_RETRIES", "3"))
+        self.retry_backoff = float(os.getenv("FETCH_RETRY_BACKOFF", "5"))
+
+        # Размер пакета для вставки в БД.
+        self.batch_size = int(os.getenv("DB_BATCH_SIZE", "1000"))
 
         # Относительный LOG_DIR преобразуется в абсолютный путь внутри проекта.
         self.log_dir = Path(os.getenv("LOG_DIR", project_dir / "logs"))
@@ -150,59 +163,95 @@ class GraderETL:
         )
         logging.info("Log initialized: %s", log_file)
 
-    def fetch_data(self) -> list[Any]:
-        """Скачивает данные из API одним простым GET-запросом."""
+    @staticmethod
+    def split_into_windows(start: datetime, end: datetime,
+                           step: timedelta) -> list[tuple[datetime, datetime]]:
+        """Делит период [start, end) на последовательные окна длиной step.
 
-        # requests автоматически добавит эти параметры к адресу API в виде
-        # ?client=Skillfactory&client_key=M2MGWS&start=...&end=...
+        Последнее окно обрезается по end. Окна не пересекаются: конец одного
+        равен началу следующего (возможный дубль на границе отсечёт source_hash).
+        """
+        if step <= timedelta(0):
+            raise ValueError("Window size must be positive")
+        windows: list[tuple[datetime, datetime]] = []
+        current = start
+        while current < end:
+            window_end = min(current + step, end)
+            windows.append((current, window_end))
+            current = window_end
+        return windows
+
+    @staticmethod
+    def format_api_datetime(value: datetime) -> str:
+        """Формат даты, который принимает API: 'YYYY-MM-DD HH:MM:SS.ffffff' (UTC)."""
+        return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+    def fetch_window(self, start: str, end: str) -> list[Any]:
+        """Скачивает одно окно с повторными попытками при сбое.
+
+        Повторяются сетевые ошибки, таймауты, HTTP 5xx и 429. Ошибки клиента
+        (4xx, например 403) и некорректный ответ сразу пробрасываются: повтор
+        их не исправит.
+        """
         params = {
             "client": self.client,
             "client_key": self.client_key,
-            "start": self.start_at,
-            "end": self.end_at,
+            "start": start,
+            "end": end,
         }
 
-        logging.info("Data download started: %s to %s", self.start_at, self.end_at)
-        started = time.monotonic()
+        for attempt in range(1, self.fetch_retries + 1):
+            started = time.monotonic()
+            try:
+                response = requests.get(self.api_url, params=params, timeout=self.timeout)
+                if response.status_code >= 500 or response.status_code == 429:
+                    raise requests.HTTPError(
+                        f"API returned HTTP {response.status_code}", response=response)
+            except requests.RequestException as exc:
+                if attempt == self.fetch_retries:
+                    raise
+                delay = self.retry_backoff * 2 ** (attempt - 1)
+                logging.warning("Window %s..%s: attempt %d/%d failed (%s), retry in %.0f s",
+                                start, end, attempt, self.fetch_retries, exc, delay)
+                time.sleep(delay)
+                continue
 
-        try:
-            # timeout не даст скрипту ждать ответ API бесконечно.
-            response = requests.get(
-                self.api_url,
-                params=params,
-                timeout=self.timeout,
-            )
-        except requests.RequestException as exc:
-            # Ошибка сети или таймаут попадут в лог целиком с именем исключения.
-            logging.error("API connection error: %s", exc)
-            raise
+            if not response.ok:
+                raise RuntimeError(
+                    f"API access error: HTTP {response.status_code} {response.reason}")
 
-        # Сначала проверяем HTTP-статус. Например, 403 означает запрет доступа.
-        if not response.ok:
-            logging.error(
-                "API access error: status_code=%s, reason=%s",
-                response.status_code,
-                response.reason,
-            )
-            raise RuntimeError(f"API returned HTTP {response.status_code}")
-
-        try:
             data = response.json()
-        except requests.JSONDecodeError as exc:
-            logging.error("API returned invalid JSON: %s", exc)
-            raise
+            # В задании ожидается именно список словарей с попытками студентов.
+            if not isinstance(data, list):
+                raise ValueError("API response must be a JSON list")
 
-        # В задании ожидается именно список словарей с попытками студентов.
-        if not isinstance(data, list):
-            raise ValueError("API response must be a JSON list")
+            logging.info("Window %s..%s: received %d records in %.2f seconds",
+                         start, end, len(data), time.monotonic() - started)
+            return data
 
-        elapsed = time.monotonic() - started
-        logging.info(
-            "Data download finished: received %d records in %.2f seconds",
-            len(data),
-            elapsed,
-        )
+        raise AssertionError("unreachable")
+
+    def fetch_data(self) -> list[Any]:
+        """Скачивает весь период START_AT..END_AT (по окнам) в один список.
+
+        Удобно для небольших периодов и отладки. Основной запуск (run)
+        обрабатывает окна по одному, не держа весь период в памяти.
+        """
+        data: list[Any] = []
+        for start, end in self.windows():
+            data.extend(self.fetch_window(start, end))
         return data
+
+    def windows(self) -> list[tuple[str, str]]:
+        """Окна загрузки для периода START_AT..END_AT в формате API."""
+        start = self.parse_datetime(self.start_at)
+        end = self.parse_datetime(self.end_at)
+        if start is None or end is None:
+            raise ValueError(f"Invalid START_AT/END_AT: {self.start_at!r}, {self.end_at!r}")
+        if start >= end:
+            raise ValueError(f"START_AT must be earlier than END_AT: {self.start_at} >= {self.end_at}")
+        return [(self.format_api_datetime(a), self.format_api_datetime(b))
+                for a, b in self.split_into_windows(start, end, self.window_size)]
 
     @staticmethod
     def parse_datetime(value: object) -> datetime | None:
@@ -403,74 +452,144 @@ class GraderETL:
                 normalized.append(item)
 
         logging.info("Data processing finished: valid=%d, skipped=%d", len(normalized), skipped)
+
+        # submit без результата формально допустим (пустое поле), но в реальных
+        # данных API не встречался: у submit всегда 0/1. Такие записи загружаются,
+        # а их количество пишется в лог, чтобы аномалию было видно сразу.
+        submit_without_result = sum(
+            1 for item in normalized if item["attempt_type"] == "submit" and item["is_correct"] is None)
+        if submit_without_result:
+            logging.warning("Loaded %d submit attempt(s) with is_correct=NULL (unexpected for API data)",
+                            submit_without_result)
         return normalized
 
-    def load_data(self, records: list[NormalizedRecord]) -> int:
-        """Создаёт структуру БД и загружает нормализованные записи."""
+    CREATE_SCHEMA_SQL = """
+        CREATE TABLE IF NOT EXISTS grader_attempts (
+            id BIGSERIAL PRIMARY KEY,
+            user_id VARCHAR(255),
+            oauth_consumer_key VARCHAR(255) NOT NULL DEFAULT '',
+            lis_result_sourcedid TEXT NOT NULL DEFAULT '',
+            lis_outcome_service_url TEXT NOT NULL DEFAULT '',
+            is_correct BOOLEAN,
+            attempt_type VARCHAR(20) CHECK (attempt_type IN ('run', 'submit')),
+            created_at TIMESTAMPTZ,
+            source_hash CHAR(64) NOT NULL UNIQUE
+        );
+        CREATE INDEX IF NOT EXISTS idx_grader_attempts_created_at
+            ON grader_attempts(created_at);
+        CREATE INDEX IF NOT EXISTS idx_grader_attempts_user_id
+            ON grader_attempts(user_id);
+    """
+
+    # Named parameters защищают значения от SQL-инъекции.
+    # ON CONFLICT исключает повторную загрузку записи с тем же хэшем.
+    INSERT_SQL = """
+        INSERT INTO grader_attempts (
+            user_id, oauth_consumer_key, lis_result_sourcedid,
+            lis_outcome_service_url, is_correct, attempt_type,
+            created_at, source_hash
+        ) VALUES (
+            %(user_id)s, %(oauth_consumer_key)s, %(lis_result_sourcedid)s,
+            %(lis_outcome_service_url)s, %(is_correct)s, %(attempt_type)s,
+            %(created_at)s, %(source_hash)s
+        )
+        ON CONFLICT (source_hash) DO NOTHING
+    """
+
+    def connect(self):
         if psycopg is None:
             raise RuntimeError("The 'psycopg' package is not installed")
+        return psycopg.connect(**self.db_config)
 
-        logging.info("Database fill started: %d records", len(records))
-        started = time.monotonic()
+    def ensure_schema(self, connection) -> None:
+        """Создаёт таблицу и индексы, если их ещё нет (повторно безопасно)."""
+        connection.execute(self.CREATE_SCHEMA_SQL)
+        connection.commit()
+
+    def insert_batch(self, connection, records: list[NormalizedRecord]) -> int:
+        """Пакетно вставляет записи и возвращает число реально вставленных строк.
+
+        executemany в psycopg 3 отправляет запросы конвейером (pipeline mode):
+        без ожидания ответа на каждую строку, что в разы быстрее execute в цикле.
+        rowcount после executemany — сумма вставленных строк (дубликаты = 0).
+        """
         inserted = 0
-
-        # Контекстное управление connection автоматически фиксирует транзакцию
-        # при успешном выходе и откатывает изменения при исключении.
-        with psycopg.connect(**self.db_config) as connection:
-            with connection.cursor() as cursor:
-                # CREATE TABLE IF NOT EXISTS делает повторный запуск безопасным:
-                # существующая таблица не создаётся заново.
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS grader_attempts (
-                        id BIGSERIAL PRIMARY KEY,
-                        user_id VARCHAR(255),
-                        oauth_consumer_key VARCHAR(255) NOT NULL DEFAULT '',
-                        lis_result_sourcedid TEXT NOT NULL DEFAULT '',
-                        lis_outcome_service_url TEXT NOT NULL DEFAULT '',
-                        is_correct BOOLEAN,
-                        attempt_type VARCHAR(20) CHECK (attempt_type IN ('run', 'submit')),
-                        created_at TIMESTAMPTZ,
-                        source_hash CHAR(64) NOT NULL UNIQUE
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_grader_attempts_created_at
-                        ON grader_attempts(created_at);
-                    CREATE INDEX IF NOT EXISTS idx_grader_attempts_user_id
-                        ON grader_attempts(user_id);
-                """)
-
-                # Named parameters защищают значения от SQL-инъекции и упрощают
-                # сопоставление словарей с колонками через ключи %(name)s.
-                insert_sql = """
-                    INSERT INTO grader_attempts (
-                        user_id, oauth_consumer_key, lis_result_sourcedid,
-                        lis_outcome_service_url, is_correct, attempt_type,
-                        created_at, source_hash
-                    ) VALUES (
-                        %(user_id)s, %(oauth_consumer_key)s, %(lis_result_sourcedid)s,
-                        %(lis_outcome_service_url)s, %(is_correct)s, %(attempt_type)s,
-                        %(created_at)s, %(source_hash)s
-                    )
-                    ON CONFLICT (source_hash) DO NOTHING
-                """
-
-                # ON CONFLICT исключает повторную загрузку записи с тем же хэшом.
-                # cursor.rowcount будет равен 1 для вставки и 0 для дубликата.
-                for record in records:
-                    cursor.execute(insert_sql, record)
-                    inserted += cursor.rowcount
-
-        elapsed = time.monotonic() - started
-        logging.info("Database fill finished: inserted=%d, duplicates_skipped=%d, elapsed=%.2f seconds",
-                     inserted, len(records) - inserted, elapsed)
+        with connection.cursor() as cursor:
+            for offset in range(0, len(records), self.batch_size):
+                chunk = records[offset:offset + self.batch_size]
+                cursor.executemany(self.INSERT_SQL, chunk)
+                inserted += max(cursor.rowcount, 0)
         return inserted
 
-    def run(self):
-        """Организует последовательность ETL-этапов и обработку ошибок."""
+    def load_data(self, records: list[NormalizedRecord]) -> int:
+        """Создаёт структуру БД и загружает записи одной транзакцией."""
+        logging.info("Database fill started: %d records", len(records))
+        started = time.monotonic()
+        # Контекстный менеджер фиксирует транзакцию при успехе и откатывает при ошибке.
+        with self.connect() as connection:
+            self.ensure_schema(connection)
+            inserted = self.insert_batch(connection, records)
+        logging.info("Database fill finished: inserted=%d, duplicates_skipped=%d, elapsed=%.2f seconds",
+                     inserted, len(records) - inserted, time.monotonic() - started)
+        return inserted
+
+    def run(self) -> int:
+        """Загружает период окнами: скачать -> проверить -> вставить -> commit.
+
+        Каждое окно фиксируется отдельной транзакцией, поэтому сбой одного окна
+        не откатывает уже загруженные. Окно, которое не удалось скачать после
+        всех повторов, пропускается и попадает в итоговый список для перезапуска.
+        Ошибка БД останавливает процесс: без базы продолжать бессмысленно.
+        """
         try:
             self.configure_logging()
-            raw = self.fetch_data()
-            normalized = self.normalize_data(raw)
-            self.load_data(normalized)
+            windows = self.windows()
+            logging.info("ETL started: %s to %s, %d window(s) of %s",
+                         self.start_at, self.end_at, len(windows), self.window_size)
+            started = time.monotonic()
+            totals = {"received": 0, "valid": 0, "skipped": 0, "inserted": 0}
+            failed: list[tuple[str, str]] = []
+
+            with self.connect() as connection:
+                self.ensure_schema(connection)
+
+                for number, (start, end) in enumerate(windows, start=1):
+                    try:
+                        raw = self.fetch_window(start, end)
+                    except Exception as exc:
+                        logging.error("Window %d/%d %s..%s failed, skipped: %s",
+                                      number, len(windows), start, end, exc)
+                        failed.append((start, end))
+                        continue
+
+                    normalized = self.normalize_data(raw)
+                    try:
+                        inserted = self.insert_batch(connection, normalized)
+                        connection.commit()
+                    except Exception:
+                        logging.error("Database error in window %d/%d %s..%s; windows before it are "
+                                      "saved, restart with START_AT=%s", number, len(windows), start, end, start)
+                        raise
+
+                    totals["received"] += len(raw)
+                    totals["valid"] += len(normalized)
+                    totals["skipped"] += len(raw) - len(normalized)
+                    totals["inserted"] += inserted
+                    logging.info("Window %d/%d done: inserted=%d, duplicates_skipped=%d",
+                                 number, len(windows), inserted, len(normalized) - inserted)
+
+            logging.info("ETL totals: received=%d, valid=%d, skipped=%d, inserted=%d, "
+                         "duplicates_skipped=%d, elapsed=%.2f seconds",
+                         totals["received"], totals["valid"], totals["skipped"], totals["inserted"],
+                         totals["valid"] - totals["inserted"], time.monotonic() - started)
+
+            if failed:
+                logging.error("ETL finished with %d failed window(s). To reload, run again with "
+                              "START_AT/END_AT set to each range below:", len(failed))
+                for start, end in failed:
+                    logging.error("  START_AT=%s  END_AT=%s", start, end)
+                return 1
+
             logging.info("ETL process completed successfully")
             return 0
         except Exception as exc:
